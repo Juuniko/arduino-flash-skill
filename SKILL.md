@@ -19,7 +19,7 @@ The user watches the window; Claude reads the log file. Never open the COM port 
 - `-Board` is the full FQBN including Tools-menu options, comma-separated, e.g.
   `esp32:esp32:esp32c3:CDCOnBoot=cdc` or `esp32:esp32:esp32s3:CDCOnBoot=cdc,EraseFlash=all`.
   - Boards plugged into the chip's native USB port need `CDCOnBoot=cdc`, or the monitor shows nothing. A board's USB ID `303A:xxxx` means native USB.
-  - List a board's options with `arduino-cli board details -b <fqbn>`. arduino-cli lives at `C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe`.
+  - List a board's options with `arduino-cli board details -b <fqbn>`. Use the arduino-cli bundled with Arduino IDE 2 (no standalone install): `<IDE folder>\resources\app\lib\backend\resources\arduino-cli.exe`, where the IDE folder is `%ProgramFiles%\Arduino IDE` or `%LOCALAPPDATA%\Programs\Arduino IDE`. flash.ps1 finds it automatically.
 - The first build for a new sketch/FQBN combination takes several minutes (full core build into `build\`); later builds take seconds. Changing any option in the FQBN means a new build folder.
 - Add `logs/` and `build/` to the project's `.gitignore` if they aren't there.
 

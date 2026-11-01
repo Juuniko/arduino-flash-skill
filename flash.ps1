@@ -41,7 +41,15 @@ foreach ($p in $others) {
 }
 if ($others) { Start-Sleep -Seconds 1 }  # give Windows a moment to release the port
 
-$cli = "C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+# arduino-cli bundled with Arduino IDE 2 (all-users or per-user install)
+$cli = @(
+  "$env:ProgramFiles\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe",
+  "$env:LOCALAPPDATA\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $cli) {
+  Write-Host "=== Arduino IDE 2 not found (looked in Program Files and %LOCALAPPDATA%\Programs)." -ForegroundColor Red
+  return
+}
 $root = (Get-Location).Path  # project folder: sketch folders, logs\ and build\ live here
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force $logDir | Out-Null
