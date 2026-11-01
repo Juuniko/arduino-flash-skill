@@ -87,7 +87,7 @@ if (-not $MonitorOnly) {
   Log "=== Upload $Sketch to $Port ($Board) at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 
   # Fixed build folder per sketch+board so the ESP32 core is only compiled once
-  $buildPath = Join-Path $root ("build\$Sketch-" + ($Board -replace '[:=]', '_'))
+  $buildPath = Join-Path $root ("build\$Sketch-" + ($Board -replace '[:=,]', '_'))
   & $cli compile -v -u -p $Port -b $Board --build-path $buildPath (Join-Path $root $Sketch) 2>&1 |
     ForEach-Object { Log "$_" }
   $ok = $LASTEXITCODE -eq 0
