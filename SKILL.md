@@ -48,26 +48,29 @@ The script closes older flash.ps1/send.ps1 windows on the same port itself, then
 
 ## Reading results
 
-Launch and wait **in the same command**: take `$t0` before `Start-Process`, then wait until the log belongs to this run (its first line `=== Run started <time>` is newer than `$t0`) and has a result marker. Until the new flash.ps1 resets the log, it still holds the previous run's `UPLOAD OK`. Shell variables don't survive between commands, so a separate wait command would lose `$t0`. `Select-String` is case-insensitive by default, and `=== Upload ...` would match `UPLOAD`, so match case-sensitively:
+Launch and wait **in the same command**: take `$t0` before `Start-Process`, then wait until the log belongs to this run (its first line `=== Run started <time>` is newer than `$t0`) and has a finish line. The same pattern works in every mode: a flash finishes at `UPLOAD OK`/`FAILED` (written before `=== Serial monitor`), `-NoMonitor` at `UPLOAD OK`, and `-MonitorOnly` at `=== Serial monitor` (or `PORT BUSY`). Until the new flash.ps1 resets the log, it still holds the previous run's `UPLOAD OK`. Shell variables don't survive between commands, so a separate wait command would lose `$t0`. `Select-String` is case-insensitive by default, and `=== Upload ...` would match `UPLOAD`, so match case-sensitively:
 
 ```powershell
 $log = "$dir\logs\<Sketch>-<Port>.log"
 $t0 = Get-Date
 Start-Process wt.exe ...   # launch line from above
-$end = $t0.AddMinutes(5)
-while ((Get-Date) -lt $end) {
+$end = $t0.AddMinutes(15); $done = $false
+while (-not $done -and (Get-Date) -lt $end) {
   $first = Get-Content $log -TotalCount 1 -ErrorAction SilentlyContinue
   $fresh = $first -match '^=== Run started (.+)$' -and [datetime]$Matches[1] -ge $t0
-  if ($fresh -and (Select-String -Path $log -Pattern "=== (UPLOAD (OK|FAILED)|PORT BUSY|ERROR)" -CaseSensitive -Quiet)) { break }
-  Start-Sleep 3
+  $done = $fresh -and (Select-String -Path $log -Pattern "=== (UPLOAD (OK|FAILED)|PORT BUSY|ERROR|Serial monitor)" -CaseSensitive -Quiet)
+  if (-not $done) { Start-Sleep 3 }
 }
-Start-Sleep 15   # let some serial output arrive
+if (-not $done) { "=== WAIT TIMED OUT after 15 min - the run has not finished; the log below is partial" }
+else { Start-Sleep 15 }   # let some serial output arrive
 Get-Content $log | Where-Object { $_ -cmatch "^=== |^    |Sketch uses|fatal|error:|\] " -and $_ -notmatch "Writing at" }
 ```
 
+Always run this with `run_in_background` when a first build is possible: foreground commands are cut off after 10 minutes, before the 15-minute cap. On `WAIT TIMED OUT`, check the window or the log's last lines before reporting anything. The build may just be slow.
+
 The filter keeps the result markers, gcc `error:` lines, esptool `fatal` errors, the size summary and serial lines. On `UPLOAD FAILED`, look around the `error:` lines for context if needed.
 
-Use `run_in_background` for first builds (minutes). Serial lines look like `[HH:mm:ss.fff] text`; lines sent to the board look like `[...] >>> text`.
+Serial lines look like `[HH:mm:ss.fff] text`; lines sent to the board look like `[...] >>> text`.
 Text without a newline (a `"> "` prompt, `Serial.print(".")` progress dots) is logged as its own line after 300 ms of quiet, so a line printed slowly can show up split in two.
 Serial is decoded as UTF-8, so `°C` and other non-ASCII text come through intact.
 To collect for N seconds while the monitor is already running: note the log's line count, wait N seconds, read only the new lines.
@@ -81,8 +84,10 @@ Reading the log while the monitor writes it is safe: flash.ps1 keeps it open wit
 The user types in the bottom pane. Claude can send too, from the project folder, while the monitor runs:
 
 ```powershell
-Set-Location $dir; & "$skill\send.ps1" -Sketch <Sketch> -Port <Port> -Line "<command>"   # exit code 1 = not queued
+Set-Location "<project folder>"; & "$env:USERPROFILE\.claude\skills\arduino-flash\send.ps1" -Sketch <Sketch> -Port <Port> -Line "<command>"   # exit code 1 = not queued
 ```
+
+Self-contained on purpose: `$dir`/`$skill` from the launch command don't exist in a later command.
 
 Each line is sent with `\n` and shows in the log as `>>> <command>`. Send only after `=== Serial monitor` appears in the log: the monitor empties the queue when it starts, so anything queued during compile/upload is dropped. The sketch must read `Serial` for this to do anything.
 
