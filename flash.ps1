@@ -11,6 +11,10 @@
 #   wt new-tab powershell -NoExit -File flash.ps1 <args> ; split-pane -H --size 0.15 powershell -File send.ps1 -Sketch <S> -Port <P>
 #
 # Close the window (or Ctrl+C) to free the COM port before the next upload.
+#
+# File sharing: the log and the .send queue are only ever opened with FileShare ReadWrite+Delete,
+# and the log stays open for the whole run. Add-Content/Set-Content are not used on them because
+# they fail whenever another process (a reader, send.ps1, antivirus) has the file open.
 
 param(
   [Parameter(Mandatory)] [string]$Sketch,
@@ -41,20 +45,21 @@ foreach ($p in $others) {
 }
 if ($others) { Start-Sleep -Seconds 1 }  # give Windows a moment to release the port
 
-# arduino-cli bundled with Arduino IDE 2 (all-users or per-user install)
-$cli = @(
-  "$env:ProgramFiles\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe",
-  "$env:LOCALAPPDATA\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $cli) {
-  Write-Host "=== Arduino IDE 2 not found (looked in Program Files and %LOCALAPPDATA%\Programs)." -ForegroundColor Red
-  return
+# Open a file so other processes can still read, append and delete it. Retries briefly,
+# because antivirus/indexer may hold a just-written file for a moment.
+function Open-Shared([string]$path, [IO.FileMode]$mode, [IO.FileAccess]$access, [int]$tries = 20) {
+  for ($i = 1; ; $i++) {
+    try { return New-Object IO.FileStream($path, $mode, $access, ([IO.FileShare]'ReadWrite, Delete')) }
+    catch { if ($i -ge $tries) { throw }; Start-Sleep -Milliseconds 50 }
+  }
 }
+
 $root = (Get-Location).Path  # project folder: sketch folders, logs\ and build\ live here
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force $logDir | Out-Null
 $log = Join-Path $logDir "$Sketch-$Port.log"
-Set-Content -Path $log -Value "" -Encoding UTF8
+$logWriter = New-Object IO.StreamWriter((Open-Shared $log ([IO.FileMode]::Create) ([IO.FileAccess]::Write)), (New-Object Text.UTF8Encoding($true)))
+$logWriter.AutoFlush = $true  # every line reaches the file immediately, even if the window is closed
 
 $truncate = $false  # set below when the window can't scroll sideways
 
@@ -66,49 +71,71 @@ function Log([string]$line) {
     if ($w -gt 1 -and $shown.Length -gt $w) { $shown = $shown.Substring(0, $w - 1) + [char]0x2026 }
   }
   Write-Host $shown
-  Add-Content -Path $log -Value $line -Encoding UTF8
+  $logWriter.WriteLine($line)
 }
 
-$host.UI.RawUI.WindowTitle = "$Sketch -> $Port"
-# Wide buffer = no line wrapping, horizontal scrollbar instead. Only the classic console
-# (conhost) supports this; Windows Terminal throws, so long lines are cut to fit there.
-try { $host.UI.RawUI.BufferSize = New-Object Management.Automation.Host.Size(2000, 9999) } catch { $truncate = $true }
-
-# Fail fast if something else (e.g. Arduino IDE Serial Monitor) still holds the port
-$probe = New-Object System.IO.Ports.SerialPort $Port, $Baud
-try { $probe.Open(); $probe.Close() }
-catch {
-  Log "=== PORT BUSY: $Port is in use or missing ($($_.Exception.InnerException.Message))"
-  Log "    Close any other Serial Monitor (Arduino IDE, PuTTY, ...) using $Port and try again."
-  return
-}
-
-if (-not $MonitorOnly) {
-  Log "=== Upload $Sketch to $Port ($Board) at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-
-  # Fixed build folder per sketch+board so the ESP32 core is only compiled once
-  $buildPath = Join-Path $root ("build\$Sketch-" + ($Board -replace '[:=,]', '_'))
-  & $cli compile -v -u -p $Port -b $Board --build-path $buildPath (Join-Path $root $Sketch) 2>&1 |
-    ForEach-Object { Log "$_" }
-  $ok = $LASTEXITCODE -eq 0
-  Log $(if ($ok) { "=== UPLOAD OK" } else { "=== UPLOAD FAILED (exit $LASTEXITCODE)" })
-
-  if (-not $ok -or $NoMonitor) { return }
-  Start-Sleep -Seconds 2  # let the board re-enumerate after reset
-}
-
-$stopAt = if ($MonitorSeconds -gt 0) { (Get-Date).AddSeconds($MonitorSeconds) } else { [datetime]::MaxValue }
-$until = if ($MonitorSeconds -gt 0) { "for $MonitorSeconds s" } else { "(close window or Ctrl+C to stop)" }
-Log "=== Serial monitor on $Port @ $Baud $until at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-$serial = New-Object System.IO.Ports.SerialPort $Port, $Baud
-$serial.DtrEnable = $true
-$serial.RtsEnable = $false  # avoid resetting the board into download mode
-$pending = ""  # partial line waiting for its newline
-# Lines queued by send.ps1; start empty so old commands aren't re-sent
-$send = Join-Path $logDir "$Sketch-$Port.send"
-[IO.File]::WriteAllText($send, "")
-$sentCount = 0
+$serial = $null
 try {
+  # First line identifies this run, so a reader can tell it from a previous run's log
+  Log "=== Run started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')"
+
+  # arduino-cli bundled with Arduino IDE 2 (all-users or per-user install)
+  $cli = @(
+    "$env:ProgramFiles\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe",
+    "$env:LOCALAPPDATA\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $MonitorOnly -and -not $cli) {
+    Log "=== ERROR: Arduino IDE 2 not found (looked in Program Files and %LOCALAPPDATA%\Programs)."
+    return
+  }
+
+  $host.UI.RawUI.WindowTitle = "$Sketch -> $Port"
+  # Wide buffer = no line wrapping, horizontal scrollbar instead. Only the classic console
+  # (conhost) supports this; Windows Terminal throws, so long lines are cut to fit there.
+  try { $host.UI.RawUI.BufferSize = New-Object Management.Automation.Host.Size(2000, 9999) } catch { $truncate = $true }
+
+  # Fail fast if something else (e.g. Arduino IDE Serial Monitor) still holds the port
+  $probe = New-Object System.IO.Ports.SerialPort $Port, $Baud
+  try { $probe.Open(); $probe.Close() }
+  catch {
+    Log "=== PORT BUSY: $Port is in use or missing ($($_.Exception.InnerException.Message))"
+    Log "    Close any other Serial Monitor (Arduino IDE, PuTTY, ...) using $Port and try again."
+    return
+  }
+
+  if (-not $MonitorOnly) {
+    Log "=== Upload $Sketch to $Port ($Board) at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+
+    # Fixed build folder per sketch+board so the ESP32 core is only compiled once
+    $buildPath = Join-Path $root ("build\$Sketch-" + ($Board -replace '[:=,]', '_'))
+    & $cli compile -v -u -p $Port -b $Board --build-path $buildPath (Join-Path $root $Sketch) 2>&1 |
+      ForEach-Object { Log "$_" }
+    $exit = $LASTEXITCODE
+    Log $(if ($exit -eq 0) { "=== UPLOAD OK" } else { "=== UPLOAD FAILED (exit $exit)" })
+
+    if ($exit -ne 0 -or $NoMonitor) { return }
+    Start-Sleep -Seconds 2  # let the board re-enumerate after reset
+  }
+
+  $stopAt = if ($MonitorSeconds -gt 0) { (Get-Date).AddSeconds($MonitorSeconds) } else { [datetime]::MaxValue }
+  $until = if ($MonitorSeconds -gt 0) { "for $MonitorSeconds s" } else { "(close window or Ctrl+C to stop)" }
+
+  # Lines queued by send.ps1; start empty so old commands aren't re-sent.
+  # Read by byte offset: only whole lines (ending in LF) are taken, and a failed read just waits for the next round.
+  $send = Join-Path $logDir "$Sketch-$Port.send"
+  (Open-Shared $send ([IO.FileMode]::Create) ([IO.FileAccess]::Write)).Dispose()
+  $sendPos = [long]0
+
+  Log "=== Serial monitor on $Port @ $Baud $until at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+  $serial = New-Object System.IO.Ports.SerialPort $Port, $Baud
+  $serial.Encoding = New-Object Text.UTF8Encoding($false)  # default is ASCII, which turns non-ASCII into '?'
+  $serial.DtrEnable = $true
+  $serial.RtsEnable = $false  # avoid resetting the board into download mode
+  $pending = ""      # partial line waiting for its newline
+  $lastRx = Get-Date # when $pending last grew
+  $disconnected = $false
+  $flushed = $false  # last partial line was shown before its newline arrived
+
   while ((Get-Date) -lt $stopAt) {
     # (Re)open the port; if the board was unplugged or reset, wait for it to come back
     if (-not $serial.IsOpen) {
@@ -119,36 +146,66 @@ try {
     }
     try { $chunk = $serial.ReadExisting() }
     catch {
+      if ($pending) { Log ("[{0}] {1}" -f $lastRx.ToString('HH:mm:ss.fff'), $pending.TrimEnd("`r")); $pending = "" }
       Log "=== $Port disconnected at $(Get-Date -Format 'HH:mm:ss'), waiting for it to come back..."
       $disconnected = $true
-      $pending = ""
+      $flushed = $false
       try { $serial.Close() } catch { }
       continue
     }
     if ($chunk) {
       $parts = ($pending + $chunk) -split "`n"
-      # every part except the last is a complete line
-      for ($i = 0; $i -lt $parts.Count - 1; $i++) {
+      # every part except the last is a complete line. If the previous text was flushed
+      # without its newline, the newline that finally arrives just ends it: skip that empty line.
+      $first = if ($flushed -and $parts[0].TrimEnd("`r") -eq "") { 1 } else { 0 }
+      $flushed = $false
+      for ($i = $first; $i -lt $parts.Count - 1; $i++) {
         Log ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $parts[$i].TrimEnd("`r"))
       }
       $pending = $parts[-1]
+      $lastRx = Get-Date
+    } elseif ($pending -and ((Get-Date) - $lastRx).TotalMilliseconds -ge 300) {
+      # Text without a newline (prompts, "....." progress dots): show it after 300 ms of quiet
+      Log ("[{0}] {1}" -f $lastRx.ToString('HH:mm:ss.fff'), $pending.TrimEnd("`r"))
+      $pending = ""
+      $flushed = $true
     }
 
     # Send lines queued by send.ps1 (or anything else appending to the .send file)
-    try { $queued = @(Get-Content -Path $send -Encoding UTF8 -ErrorAction Stop) } catch { $queued = @() }
-    if ($queued.Count -lt $sentCount) { $sentCount = $queued.Count }  # file was reset
-    for (; $sentCount -lt $queued.Count; $sentCount++) {
-      $cmd = $queued[$sentCount]
+    $fs = $null
+    try { $fs = Open-Shared $send ([IO.FileMode]::Open) ([IO.FileAccess]::Read) 1 } catch { }
+    if ($fs) {
+      $cmds = @()
       try {
-        $serial.Write($cmd + "`n")
-        Log ("[{0}] >>> {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $cmd)
-      } catch {
-        Log "=== Not sent ($Port not connected): $cmd"
+        if ($fs.Length -lt $sendPos) { $sendPos = 0 }  # file was emptied by someone else
+        if ($fs.Length -gt $sendPos) {
+          $fs.Position = $sendPos
+          $buf = New-Object byte[] ($fs.Length - $sendPos)
+          $n = $fs.Read($buf, 0, $buf.Length)
+          $lastLf = -1
+          for ($j = $n - 1; $j -ge 0; $j--) { if ($buf[$j] -eq 10) { $lastLf = $j; break } }
+          if ($lastLf -ge 0) {
+            $text = [Text.Encoding]::UTF8.GetString($buf, 0, $lastLf + 1).TrimStart([char]0xFEFF)
+            $sendPos += $lastLf + 1
+            $lines = $text -split "`r?`n"
+            $cmds = $lines[0..($lines.Count - 2)]  # last element is the empty string after the final LF
+          }
+        }
+      } catch { } finally { $fs.Dispose() }
+      foreach ($cmd in $cmds) {
+        try {
+          $serial.Write($cmd + "`n")
+          Log ("[{0}] >>> {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $cmd)
+        } catch {
+          Log "=== Not sent ($Port not connected): $cmd"
+        }
       }
     }
     Start-Sleep -Milliseconds 100
   }
+  if ($pending) { Log ("[{0}] {1}" -f $lastRx.ToString('HH:mm:ss.fff'), $pending.TrimEnd("`r")) }
   Log "=== Monitor stopped after $MonitorSeconds s"
 } finally {
-  if ($serial.IsOpen) { $serial.Close() }
+  if ($serial -and $serial.IsOpen) { $serial.Close() }
+  $logWriter.Dispose()
 }

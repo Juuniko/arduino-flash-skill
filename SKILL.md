@@ -48,30 +48,43 @@ The script closes older flash.ps1/send.ps1 windows on the same port itself, then
 
 ## Reading results
 
-Wait for the result in a loop, then read the log. `Select-String` is case-insensitive by default, and the first line is `=== Upload ...`, so match case-sensitively:
+Launch and wait **in the same command**: take `$t0` before `Start-Process`, then wait until the log belongs to this run (its first line `=== Run started <time>` is newer than `$t0`) and has a result marker. Until the new flash.ps1 resets the log, it still holds the previous run's `UPLOAD OK`. Shell variables don't survive between commands, so a separate wait command would lose `$t0`. `Select-String` is case-insensitive by default, and `=== Upload ...` would match `UPLOAD`, so match case-sensitively:
 
 ```powershell
 $log = "$dir\logs\<Sketch>-<Port>.log"
-$end = (Get-Date).AddMinutes(5)
-while ((Get-Date) -lt $end) { if (Select-String -Path $log -Pattern "=== (UPLOAD (OK|FAILED)|PORT BUSY)" -CaseSensitive -Quiet) { break }; Start-Sleep 3 }
+$t0 = Get-Date
+Start-Process wt.exe ...   # launch line from above
+$end = $t0.AddMinutes(5)
+while ((Get-Date) -lt $end) {
+  $first = Get-Content $log -TotalCount 1 -ErrorAction SilentlyContinue
+  $fresh = $first -match '^=== Run started (.+)$' -and [datetime]$Matches[1] -ge $t0
+  if ($fresh -and (Select-String -Path $log -Pattern "=== (UPLOAD (OK|FAILED)|PORT BUSY|ERROR)" -CaseSensitive -Quiet)) { break }
+  Start-Sleep 3
+}
 Start-Sleep 15   # let some serial output arrive
-Get-Content $log | Where-Object { $_ -cmatch "^=== |^    |Sketch uses|fatal|\] " -and $_ -notmatch "Writing at" }
+Get-Content $log | Where-Object { $_ -cmatch "^=== |^    |Sketch uses|fatal|error:|\] " -and $_ -notmatch "Writing at" }
 ```
 
+The filter keeps the result markers, gcc `error:` lines, esptool `fatal` errors, the size summary and serial lines. On `UPLOAD FAILED`, look around the `error:` lines for context if needed.
+
 Use `run_in_background` for first builds (minutes). Serial lines look like `[HH:mm:ss.fff] text`; lines sent to the board look like `[...] >>> text`.
+Text without a newline (a `"> "` prompt, `Serial.print(".")` progress dots) is logged as its own line after 300 ms of quiet, so a line printed slowly can show up split in two.
+Serial is decoded as UTF-8, so `°C` and other non-ASCII text come through intact.
 To collect for N seconds while the monitor is already running: note the log's line count, wait N seconds, read only the new lines.
 
-Log markers: `=== UPLOAD OK`, `=== UPLOAD FAILED (exit n)`, `=== PORT BUSY ...`, `=== <Port> disconnected ...` / `reconnected ...` (the monitor survives unplugging and board resets), `=== Monitor stopped after N s`.
+Log markers: `=== Run started <time>` (always the first line), `=== UPLOAD OK`, `=== UPLOAD FAILED (exit n)`, `=== PORT BUSY ...`, `=== ERROR: ...`, `=== <Port> disconnected ...` / `reconnected ...` (the monitor survives unplugging and board resets), `=== Monitor stopped after N s`.
+
+Reading the log while the monitor writes it is safe: flash.ps1 keeps it open with full sharing. Never write to the log or the `.send` file with `Add-Content`/`Set-Content`: they fail whenever another process has the file open.
 
 ## Sending to the board
 
-The user types in the bottom pane. Claude can send too by appending a line to the queue file while the monitor runs:
+The user types in the bottom pane. Claude can send too, from the project folder, while the monitor runs:
 
 ```powershell
-Add-Content -Path "$dir\logs\<Sketch>-<Port>.send" -Value "<command>" -Encoding UTF8
+Set-Location $dir; & "$skill\send.ps1" -Sketch <Sketch> -Port <Port> -Line "<command>"   # exit code 1 = not queued
 ```
 
-Each line is sent with `\n`. The sketch must read `Serial` for this to do anything.
+Each line is sent with `\n` and shows in the log as `>>> <command>`. Send only after `=== Serial monitor` appears in the log: the monitor empties the queue when it starts, so anything queued during compile/upload is dropped. The sketch must read `Serial` for this to do anything.
 
 ## Opening sketches in the Arduino IDE
 
